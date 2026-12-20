@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `monmon --no-sudo` shows live per-core load, available GPU counters, memory,
+  swap and processes.
+- Press `g` to rank processes by recent GPU time. The GPU panel identifies
+  the leading client and shows the measurement window in both modes.
+- The process table scrolls through the full list, with no top-30 cutoff.
+- Thin per-core meters and adaptive CPU and GPU charts use the available
+  terminal height and show recent averages and peaks.
+- The dashboard names the chip and core types, including Performance and
+  Super on M5 Max, and shows per-core histories in wider windows.
+- Filter by PID or name and sort by clicking the CPU or memory heading.
+  Sorting and filtering also work on paused snapshots.
+
+### Fixed
+- Compact layouts keep numeric columns and the process table visible at 80×24.
+- Process scanning runs off the UI thread. Typing no longer resets CPU deltas.
+- Termination uses the identity of the selected process even if its PID is reused.
+- Missing telemetry, stale data and combined power are labeled explicitly.
+  An ended hardware stream falls back to CPU, memory and processes.
+- Invalid intervals fail before sudo. Repeated malformed samples no longer
+  stop the reader, and queued peaks count toward the power scales.
+
 ## 0.3.0 — 2026-07-10
 
 ### Added

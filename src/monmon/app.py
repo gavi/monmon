@@ -2,299 +2,49 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import queue
 import time
-from collections import deque
-from collections.abc import Iterable
 
 import psutil
-from rich.console import Group
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
-from textual import events
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.message import Message
-from textual.reactive import reactive
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Header, Input, Static
-from textual.widgets.data_table import CellDoesNotExist
+from textual.widgets import DataTable, Footer, Input, Static
+from textual.widgets.data_table import ColumnKey
 
-from .power import (
-    ClusterSample,
-    PowermetricsError,
-    PowermetricsReader,
-    PowerSample,
-)
-from .procs import snapshot as proc_snapshot
-
-BAR_CHARS = " ▏▎▍▌▋▊▉█"
-SPARK_CHARS = "▁▂▃▄▅▆▇█"
-
-
-def _load_color(ratio: float) -> str:
-    if ratio < 0.33:
-        return "green"
-    if ratio < 0.66:
-        return "yellow"
-    return "red"
-
-
-def spark(values: Iterable[float], width: int = 24, style: str | None = None) -> Text:
-    """Render the most recent `width` values (each 0..1) as a sparkline.
-
-    Colored per-value by load unless a fixed `style` is given.
-    """
-    vals = list(values)[-width:]
-    text = Text(" " * (width - len(vals)))
-    for v in vals:
-        v = max(0.0, min(1.0, v))
-        ch = SPARK_CHARS[round(v * (len(SPARK_CHARS) - 1))]
-        text.append(ch, style=style or _load_color(v))
-    return text
-
-
-class History:
-    """Rolling per-metric samples feeding the sparklines (most recent last)."""
-
-    def __init__(self, maxlen: int = 60) -> None:
-        self.cpu_active: deque[float] = deque(maxlen=maxlen)
-        self.gpu_active: deque[float] = deque(maxlen=maxlen)
-        self.ane_ratio: deque[float] = deque(maxlen=maxlen)
-        self.package_mw: deque[float] = deque(maxlen=maxlen)
-        self.ram_used: deque[float] = deque(maxlen=maxlen)
-
-
-def overall_cpu_active(sample: PowerSample) -> float:
-    """Mean active-residency across all cores (clusters as fallback)."""
-    cores = [core for cluster in sample.clusters for core in cluster.cores]
-    if cores:
-        return sum(c.active for c in cores) / len(cores)
-    if sample.clusters:
-        return sum(c.active for c in sample.clusters) / len(sample.clusters)
-    return 0.0
-
-
-def hbar(ratio: float, width: int = 20) -> Text:
-    ratio = max(0.0, min(1.0, ratio))
-    total = ratio * width
-    full = int(total)
-    remainder = total - full
-    partial_idx = int(remainder * (len(BAR_CHARS) - 1))
-    bar = "█" * full
-    if full < width:
-        bar += BAR_CHARS[partial_idx]
-        bar += " " * (width - full - 1)
-    return Text(bar, style=_load_color(ratio))
-
-
-def fmt_mhz(mhz: float) -> str:
-    if mhz >= 1000:
-        return f"{mhz / 1000:.2f} GHz"
-    return f"{mhz:.0f} MHz"
-
-
-def fmt_mw(mw: float | None) -> str:
-    if mw is None:
-        return "—"
-    if mw >= 1000:
-        return f"{mw / 1000:.2f} W"
-    return f"{mw:.0f} mW"
-
-
-def cluster_label(c: ClusterSample) -> str:
-    if c.kind == "E":
-        return f"[bold cyan]{c.name}[/] (efficiency)"
-    if c.kind == "P":
-        return f"[bold magenta]{c.name}[/] (performance)"
-    return f"[bold]{c.name}[/]"
-
-
-class CpuPanel(Static):
-    sample: reactive[PowerSample | None] = reactive(None)
-
-    def __init__(self, history: History, id: str | None = None) -> None:
-        super().__init__(id=id)
-        self.history = history
-
-    def render(self):
-        if self.sample is None:
-            return Panel(Text("waiting for samples…", style="dim"), title="CPU", border_style="blue")
-
-        groups: list = []
-        for cluster in self.sample.clusters:
-            groups.append(
-                Text.from_markup(
-                    f"  {cluster_label(cluster)} · avg {cluster.active * 100:5.1f}%"
-                    f"  @ {fmt_mhz(cluster.freq_mhz)}",
-                    overflow="ellipsis",
-                )
-            )
-            t = Table.grid(padding=(0, 1))
-            t.add_column(justify="right", style="dim", min_width=6)
-            t.add_column(min_width=22)
-            t.add_column(justify="right", min_width=8)
-            t.add_column(justify="right", style="dim", min_width=9)
-            for core in cluster.cores:
-                t.add_row(
-                    f"cpu{core.cpu_id}",
-                    hbar(core.active, 24),
-                    f"{core.active * 100:5.1f}%",
-                    fmt_mhz(core.freq_mhz),
-                )
-            groups.append(t)
-            groups.append(Text(""))
-
-        if self.history.cpu_active:
-            t = Table.grid(padding=(0, 1))
-            t.add_column(justify="right", style="dim", min_width=6)
-            t.add_column(min_width=22)
-            t.add_column(justify="right", min_width=8)
-            t.add_row(
-                "hist",
-                spark(self.history.cpu_active, 24),
-                f"{self.history.cpu_active[-1] * 100:5.1f}%",
-            )
-            groups.append(t)
-
-        title = f"CPU · {fmt_mw(self.sample.cpu_power_mw)}"
-        return Panel(Group(*groups), title=title, border_style="blue")
-
-
-class GpuPanel(Static):
-    sample: reactive[PowerSample | None] = reactive(None)
-
-    def __init__(self, history: History, id: str | None = None) -> None:
-        super().__init__(id=id)
-        self.history = history
-
-    def render(self):
-        if self.sample is None:
-            return Panel(Text("waiting…", style="dim"), title="GPU", border_style="green")
-        s = self.sample
-        t = Table.grid(padding=(0, 1))
-        t.add_column(justify="right", style="dim", min_width=10)
-        t.add_column(min_width=24)
-        t.add_column(justify="right", min_width=8)
-        t.add_row("active", hbar(s.gpu_active, 28), f"{s.gpu_active * 100:5.1f}%")
-        t.add_row("freq", Text(fmt_mhz(s.gpu_freq_mhz)), "")
-        t.add_row("power", Text(fmt_mw(s.gpu_power_mw)), "")
-        t.add_row("hist", spark(self.history.gpu_active, 28), "")
-        return Panel(t, title="GPU", border_style="green")
-
-
-class AnePanel(Static):
-    sample: reactive[PowerSample | None] = reactive(None)
-    ceiling_mw: reactive[float] = reactive(8000.0)
-
-    def __init__(self, history: History, id: str | None = None) -> None:
-        super().__init__(id=id)
-        self.history = history
-
-    def render(self):
-        if self.sample is None:
-            return Panel(Text("waiting…", style="dim"), title="NPU (ANE)", border_style="magenta")
-        s = self.sample
-        # ANE has no active-residency counter exposed by powermetrics, so we
-        # approximate "in use" from power draw. The ceiling starts at a
-        # conservative 8 W and self-calibrates up to the session's peak draw.
-        mw = s.ane_power_mw or 0.0
-        ratio = min(1.0, mw / self.ceiling_mw) if self.ceiling_mw else 0.0
-        t = Table.grid(padding=(0, 1))
-        t.add_column(justify="right", style="dim", min_width=10)
-        t.add_column(min_width=24)
-        t.add_column(justify="right", min_width=8)
-        in_use = mw > 1.0
-        status = Text("● in use", style="bold magenta") if in_use else Text("○ idle", style="dim")
-        t.add_row("state", status, "")
-        t.add_row("power", hbar(ratio, 28), fmt_mw(s.ane_power_mw))
-        t.add_row("hist", spark(self.history.ane_ratio, 28), "")
-        return Panel(t, title="NPU (Apple Neural Engine)", border_style="magenta")
-
-
-class SummaryBar(Static):
-    sample: reactive[PowerSample | None] = reactive(None)
-    stream_alive: reactive[bool] = reactive(True)
-    paused: reactive[bool] = reactive(False)
-
-    def __init__(self, history: History, id: str | None = None) -> None:
-        super().__init__(id=id)
-        self.history = history
-
-    def render(self):
-        left = Text()
-        if self.sample and self.sample.hw_model:
-            left.append(f"{self.sample.hw_model}  ", style="bold")
-        left.append(f"{psutil.cpu_count(logical=False) or '?'} cores physical / ")
-        left.append(f"{psutil.cpu_count(logical=True) or '?'} logical   ")
-
-        if self.sample:
-            left.append(f"package: {fmt_mw(self.sample.package_power_mw)}", style="yellow")
-            peak = max(self.history.package_mw, default=0.0)
-            if peak > 0:
-                left.append("  ")
-                left.append_text(spark((v / peak for v in self.history.package_mw), 20, style="yellow"))
-        if self.paused:
-            left.append("  ⏸ paused", style="bold yellow")
-        if not self.stream_alive:
-            left.append("  powermetrics ended — quit and rerun: sudo -v && monmon", style="bold red")
-        return left
-
-
-class MemPanel(Static):
-    mem: reactive[tuple | None] = reactive(None)
-
-    def __init__(self, history: History, id: str | None = None) -> None:
-        super().__init__(id=id)
-        self.history = history
-
-    def render(self):
-        if self.mem is None:
-            return Panel(Text("waiting…", style="dim"), title="Memory", border_style="yellow")
-        vm, swap = self.mem
-        gib = 1024**3
-        used_gb = (vm.total - vm.available) / gib
-        t = Table.grid(padding=(0, 1))
-        t.add_column(justify="right", style="dim", min_width=10)
-        t.add_column(min_width=24)
-        t.add_column(justify="right", min_width=8)
-        t.add_row("ram", hbar(vm.percent / 100.0, 28), f"{vm.percent:5.1f}%")
-        t.add_row("", Text(f"{used_gb:.1f} / {vm.total / gib:.1f} GB used", style="dim"), "")
-        if swap.total:
-            t.add_row(
-                "swap",
-                hbar(swap.percent / 100.0, 28),
-                f"{swap.used / gib:5.1f} GB",
-            )
-        else:
-            t.add_row("swap", Text("none", style="dim"), "")
-        t.add_row("hist", spark(self.history.ram_used, 28), "")
-        return Panel(t, title="Memory", border_style="yellow")
-
+from .gpu import GpuActivity, GpuSampler
+from .hardware import Hardware
+from .panels import LILAC, MUTED, AnePanel, CpuPanel, GpuPanel, History, MemPanel, SummaryBar
+from .power import PowermetricsError, PowermetricsReader
+from .procs import ProcInfo, prime, snapshot, top
 
 HELP_TEXT = """\
-[bold]monmon keys[/bold]
+[bold]monmon[/]   [dim]Keyboard shortcuts[/]
 
-  [bold cyan]s[/]  sort process table by cpu / mem
-  [bold cyan]/[/]  filter processes by name (esc clears)
-  [bold cyan]k[/]  kill the selected process (asks first)
-  [bold cyan]p[/]  pause / resume sampling
-  [bold cyan]?[/]  this help
-  [bold cyan]q[/]  quit
+  [bold cyan]↑ ↓[/]    Select a process
+  [bold cyan]s[/]      Sort by CPU or memory
+  [bold cyan]g[/]      Rank by recent GPU time
+  [bold cyan]/[/]      Filter by name or PID
+  [bold cyan]Enter[/]  Keep filter and return to the table
+  [bold cyan]Esc[/]    Clear filter or close a dialog
+  [bold cyan]k[/]      Send SIGTERM after confirmation
+  [bold cyan]p[/]      Pause or resume the display
+  [bold cyan]q[/]      Quit
 
-[dim]Data: powermetrics (CPU / GPU / ANE) + psutil (processes, memory).
-The ANE bar scales to an 8 W ceiling that self-calibrates to the
-session's peak draw.[/dim]"""
+[dim]100% CPU equals one fully busy core.
+GPU s counts recently completed GPU time per process.
+The Neural Engine bar shows estimated power.[/]
+
+[bold cyan]Esc[/]  Close"""
 
 
 class HelpScreen(ModalScreen):
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close", show=False),
-        Binding("question_mark", "close", "Close", show=False),
-    ]
+    BINDINGS = [Binding("escape,q,question_mark", "close", "Close")]
 
     def compose(self) -> ComposeResult:
         yield Static(HELP_TEXT, id="help-body")
@@ -315,10 +65,12 @@ class ConfirmKillScreen(ModalScreen[bool]):
         self.proc_name = proc_name
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            f"Kill [bold]{self.proc_name}[/] (pid {self.pid})?   [bold green]y[/] / [bold red]n[/]",
-            id="confirm-body",
-        )
+        body = Text("Terminate ", style="bold")
+        body.append(self.proc_name, style="bold cyan")
+        body.append(f" (PID {self.pid})?\n\n")
+        body.append("y  Send SIGTERM", style="bold red")
+        body.append("    n / Esc  Cancel")
+        yield Static(body, id="confirm-body")
 
     def action_confirm(self) -> None:
         self.dismiss(True)
@@ -328,252 +80,396 @@ class ConfirmKillScreen(ModalScreen[bool]):
 
 
 class ProcPanel(Static):
-    class FilterChanged(Message):
-        pass
-
     def __init__(self, id: str | None = None) -> None:
         super().__init__(id=id)
-        self.sort_by = "cpu"  # or "mem"
+        self.sort_by = "cpu"
         self.filter_text = ""
+        self._rows: list[ProcInfo] = []
+        self._visible: dict[str, ProcInfo] = {}
+        self._gpu_col: ColumnKey | None = None
+        self._follow_selection = False
 
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="filter processes… (esc clears)", id="proc-filter")
+        yield Input(placeholder="Name or PID · Enter to apply · Esc to clear", id="proc-filter")
+        yield Static("Collecting processes…", id="empty")
         yield DataTable(id="proc-table", zebra_stripes=True, cursor_type="row")
 
+    def on_mount(self) -> None:
+        self.table = self.query_one(DataTable)
+        self._pid_col = self.table.add_column("PID", width=5)
+        self._name_col = self.table.add_column("Process", width=7)
+        self._cpu_col = self.table.add_column(" CPU %", width=6)
+        self._mem_col = self.table.add_column(" Mem MiB", width=8)
+
+    def on_resize(self) -> None:
+        if self._rows:
+            self.refresh_rows()
+
     def show_filter(self) -> None:
-        inp = self.query_one("#proc-filter", Input)
+        inp = self.query_one(Input)
         inp.display = True
         inp.focus()
 
-    def hide_filter(self) -> None:
-        inp = self.query_one("#proc-filter", Input)
-        inp.value = ""
-        inp.display = False
-        self.filter_text = ""
-        self.query_one("#proc-table", DataTable).focus()
-        self.post_message(self.FilterChanged())
-
     def on_input_changed(self, event: Input.Changed) -> None:
         self.filter_text = event.value
-        self.post_message(self.FilterChanged())
+        self.refresh_rows(reset=True)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.query_one("#proc-table", DataTable).focus()
+        self.table.focus()
+
+    def on_data_table_row_highlighted(self) -> None:
+        self._follow_selection = True
+
+    def on_data_table_row_selected(self) -> None:
+        self._follow_selection = True
+
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        for key, by in ((self._cpu_col, "cpu"), (self._mem_col, "mem"), (self._gpu_col, "gpu")):
+            if event.column_key == key:
+                self.sort_by = by
+                self.refresh_rows(reset=True)
 
     def on_key(self, event: events.Key) -> None:
-        if event.key == "escape" and self.query_one("#proc-filter", Input).has_focus:
+        if event.key == "escape" and self.query_one(Input).display:
             event.stop()
-            self.hide_filter()
+            inp = self.query_one(Input)
+            inp.value = ""
+            inp.display = False
+            self.table.focus()
 
-    def on_mount(self) -> None:
-        table: DataTable = self.query_one("#proc-table", DataTable)
-        cols = table.add_columns("PID", "Process", "CPU %", "Mem MB")
-        self._name_col, self._cpu_col, self._mem_col = cols[1:]
+    def selected(self) -> ProcInfo | None:
+        if not self.table.row_count:
+            return None
+        key = self.table.coordinate_to_cell_key(self.table.cursor_coordinate).row_key
+        return self._visible.get(key.value or "")
 
-    def update_rows(self, rows) -> None:
-        """Diff rows into the table keyed by PID so cursor and scroll survive."""
-        table: DataTable = self.query_one("#proc-table", DataTable)
+    def update_rows(self, rows: list[ProcInfo]) -> None:
+        self._rows = rows
+        self.refresh_rows()
 
-        cursor_key = None
-        if table.row_count:
-            try:
-                cursor_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
-            except CellDoesNotExist:
-                pass
+    def cursor_visible(self) -> bool:
+        table = self.table
+        offset = table.cursor_row - table.scroll_offset.y
+        return 0 <= offset < table.scrollable_content_region.height - table.header_height
 
-        alive = {str(r.pid) for r in rows}
-        for gone in [k for k in table.rows if k.value not in alive]:
-            table.remove_row(gone)
+    def refresh_rows(self, reset: bool = False) -> None:
+        # Automatic highlights on insert and sort aren't user selections.
+        with self.table.prevent(DataTable.RowHighlighted):
+            self._sync_rows(reset)
 
-        for r in rows:
-            key = str(r.pid)
-            name = r.name[:32]
-            cpu = f"{r.cpu_percent:6.1f}"
-            mem = f"{r.mem_mb:8.1f}"
+    def _sync_rows(self, reset: bool) -> None:
+        table = self.table
+        cursor = self.selected() if not reset and (self._follow_selection or table.cursor_row) else None
+        scroll_y = table.scroll_y
+        visible = self.cursor_visible()
+        if self._gpu_col is None and any(r.gpu_seconds is not None for r in self._rows):
+            self._gpu_col = table.add_column("  GPU s", width=7)
+        rows = top(self._rows, self.sort_by, self.filter_text)
+        self._visible = {str(row.pid): row for row in rows}
+        empty = self.query_one("#empty", Static)
+        empty.display = not rows
+        if not rows:
+            empty.update("No matching processes" if self.filter_text else "Collecting processes…")
+        sort = {"cpu": "CPU", "mem": "Memory", "gpu": "GPU time"}[self.sort_by]
+        self.border_title = f"Processes  ·  {sort} ↓"
+        self.border_subtitle = (
+            f"{len(rows)} of {len(self._rows)}" if self.filter_text else f"{len(rows)} processes"
+        )
+        # Reserve room for numeric columns, padding and the vertical scrollbar.
+        compact = self._gpu_col is not None and self.size.width < 46
+        table.cell_padding = 0 if compact else 1
+        table.columns[self._pid_col].width = 6 if compact else 5
+        reserved = sum(c.get_render_width(table) for k, c in table.columns.items() if k != self._name_col)
+        width = max(7, self.size.width - reserved - 2 * table.cell_padding - 1)
+        column = table.columns[self._name_col]
+        resized = column.width != width
+        column.width = width
+        gone = [k for k in table.rows if k.value not in self._visible]
+        if len(gone) > 25:  # Avoid reindexing hundreds of rows on every filter keystroke.
+            table.clear()
+        else:
+            for key_to_remove in gone:
+                table.remove_row(key_to_remove)
+
+        def number(value: float | None, width: int) -> str:
+            if value is None:
+                return "—".rjust(width)
+            text = f"{value:{width}.1f}"
+            # Compact columns share a boundary. Reserve a leading space.
+            return f"{value:{width}.0f}" if compact and not text.startswith(" ") else text
+
+        for key, row in self._visible.items():
+            name = Text(row.name, no_wrap=True)
+            name.truncate(width, overflow="ellipsis")
+            cells = {
+                self._name_col: name,
+                self._cpu_col: number(row.cpu_percent, 6),
+                self._mem_col: number(row.mem_mb, 8),
+            }
+            if self._gpu_col is not None:
+                seconds = row.gpu_seconds
+                if seconds is None:
+                    cells[self._gpu_col] = Text("      —", style=MUTED)
+                else:
+                    gpu_value = "  <0.01" if 0 < seconds < 0.005 else f"{seconds:7.2f}"
+                    cells[self._gpu_col] = Text(gpu_value, style=LILAC if seconds else MUTED)
             if key in table.rows:
-                table.update_cell(key, self._name_col, name, update_width=True)
-                table.update_cell(key, self._cpu_col, cpu)
-                table.update_cell(key, self._mem_col, mem)
+                for col, value in cells.items():
+                    if resized or value != table.get_cell(key, col):
+                        table.update_cell(key, col, value, update_width=resized)
+                        resized = False
             else:
-                table.add_row(key, name, cpu, mem, key=key)
+                table.add_row(key, *cells.values(), key=key)
 
-        sort_col = self._mem_col if self.sort_by == "mem" else self._cpu_col
-        table.sort(sort_col, key=float, reverse=True)
-
-        if cursor_key is not None and cursor_key.value in alive:
-            table.move_cursor(row=table.get_row_index(cursor_key))
+        # Preserve full-precision order even when the displayed numbers round to a tie.
+        order = {key: i for i, key in enumerate(self._visible)}
+        table.sort(self._pid_col, key=order.__getitem__)
+        self._follow_selection = cursor is not None and str(cursor.pid) in order
+        if reset:
+            table.move_cursor(row=0, animate=False)
+            table.scroll_home(animate=False)
+        elif cursor and self._follow_selection:
+            table.move_cursor(row=order[str(cursor.pid)], scroll=visible)
+            if not visible:
+                # Textual's coordinate watcher also scrolls on row changes.
+                table.call_after_refresh(table.scroll_to, y=scroll_y, animate=False, immediate=True)
 
 
 class MonMonApp(App):
     CSS = """
-    Screen { layout: vertical; }
+    Screen { layout: vertical; background: #101925; color: #e0ebf8; }
     #top-row { height: 1fr; }
-    #left { width: 2fr; }
+    CpuPanel { width: 1fr; height: 1fr; }
     #right { width: 1fr; }
-    CpuPanel { height: 1fr; }
-    GpuPanel { height: auto; min-height: 8; }
-    AnePanel { height: auto; min-height: 8; }
-    MemPanel { height: auto; min-height: 8; }
-    ProcPanel { height: 1fr; }
-    SummaryBar { height: 1; padding: 0 1; background: $panel; }
-    #proc-filter { display: none; height: 3; }
-    HelpScreen, ConfirmKillScreen { align: center middle; }
+    Meter { height: 4; }
+    GpuPanel { height: 5; }
+    ProcPanel {
+        height: 1fr; border: round #354961; border-title-color: #72ceff;
+        border-title-style: bold; border-subtitle-color: #94a8bd;
+    }
+    SummaryBar { height: 1; padding: 0 1; background: #1c2b40; }
+    #proc-filter { display: none; height: 1; border: none; padding: 0 1; background: #213851; }
+    #empty { color: #94a8bd; padding: 0 1; }
+    DataTable { height: 1fr; background: #101925; scrollbar-size: 1 1; }
+    DataTable > .datatable--header { background: #1c2b40; color: #a9c4da; text-style: bold; }
+    DataTable > .datatable--even-row { background: #101925; }
+    DataTable > .datatable--odd-row { background: #152233; }
+    DataTable:focus > .datatable--cursor { background: #26536c; color: #ffffff; text-style: bold; }
+    Footer { background: #1c2b40; }
+    FooterKey { background: #1c2b40; }
+    FooterKey > .footer-key--key { color: #54dfbd; background: #1c2b40; }
+    HelpScreen, ConfirmKillScreen { align: center middle; background: #060d18 70%; }
     #help-body, #confirm-body {
-        width: auto; max-width: 72; height: auto;
-        padding: 1 2; background: $surface; border: round $primary;
+        width: auto; max-width: 95%; height: auto; max-height: 100%;
+        padding: 1 2; background: #152233; border: round #72ceff;
     }
     Screen.-narrow #top-row { layout: vertical; }
-    Screen.-narrow #left { width: 1fr; height: 45%; }
+    Screen.-narrow CpuPanel { width: 1fr; height: 40%; }
     Screen.-narrow #right { width: 1fr; height: 1fr; }
+    Screen.-short Meter, Screen.-narrow.-medium Meter { height: 1; }
     """
-    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (100, "-wide")]
-    # Never auto-focus the hidden filter Input — letters would type into it
-    # invisibly instead of reaching the app bindings.
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (80, "-wide")]
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (21, "-medium"), (35, "-tall")]
     AUTO_FOCUS = "#proc-table"
     BINDINGS = [
         Binding("q", "quit", "Quit"),
-        Binding("s", "toggle_sort", "Sort cpu/mem"),
+        Binding("s", "toggle_sort", "Sort"),
+        Binding("g", "sort_gpu", "GPU"),
         Binding("slash", "filter_procs", "Filter", key_display="/"),
-        Binding("k", "kill_proc", "Kill"),
+        Binding("k", "kill_proc", "Terminate"),
         Binding("p", "toggle_pause", "Pause"),
         Binding("question_mark", "help", "Help", key_display="?"),
         Binding("ctrl+c", "quit", "Quit", show=False),
     ]
 
-    def __init__(self, interval_ms: int = 1000) -> None:
+    def __init__(self, interval_ms: int = 1000, no_sudo: bool = False) -> None:
         super().__init__()
-        self.interval_ms = interval_ms
+        self.interval_ms = max(200, interval_ms) if no_sudo else interval_ms
+        self.no_sudo = no_sudo
         self.reader = PowermetricsReader(interval_ms=interval_ms)
+        self.gpu = GpuSampler()
+        self.hardware = Hardware.detect()
         self.history = History()
-        self._ane_ceiling_mw = 8000.0
         self._last_error = 0.0
+        self._last_sample = time.monotonic()
         self._stream_dead = False
         self._paused = False
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
-        yield SummaryBar(self.history, id="summary")
+        yield SummaryBar(self.history, self.hardware, self.interval_ms, self.no_sudo)
         with Horizontal(id="top-row"):
-            with Vertical(id="left"):
-                yield CpuPanel(self.history, id="cpu")
+            yield CpuPanel(self.history, self.hardware)
             with Vertical(id="right"):
                 yield GpuPanel(self.history, id="gpu")
                 yield AnePanel(self.history, id="ane")
                 yield MemPanel(self.history, id="mem")
                 yield ProcPanel(id="proc")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         self.title = "monmon"
-        self.sub_title = "E/P cores · GPU · NPU"
-        try:
-            self.reader.start()
-        except PowermetricsError as exc:
-            self.notify(f"Cannot start powermetrics: {exc}", severity="error", timeout=10)
-            return
-        self.set_interval(max(0.2, self.interval_ms / 1000.0), self._poll_power)
-        self.set_interval(1.5, self._poll_procs)
+        if self.no_sudo:
+            self._use_cpu_only()
+        else:
+            try:
+                self.reader.start()
+            except PowermetricsError as exc:
+                self._use_cpu_only(str(exc))
+        # Notice a failed stream promptly, even at long sampling intervals.
+        interval = self.interval_ms / 1000.0
+        if not self.no_sudo and not self._stream_dead:
+            self._power_timer = self.set_interval(max(0.2, min(1.0, interval)), self._poll_power)
+        self._start_processes()
+
+    @work
+    async def _start_processes(self) -> None:
+        self._poll_memory()
+        await asyncio.to_thread(prime)
+        await asyncio.to_thread(self.gpu.sample)
+        await asyncio.sleep(0.5)
+        while True:
+            if not self._paused:
+                gpu = await asyncio.to_thread(self.gpu.sample)
+                rows = await asyncio.to_thread(snapshot, gpu)
+                if not self._paused:
+                    self._update_gpu(gpu)
+                    self.query_one(ProcPanel).update_rows(rows)
+                    self._poll_memory()
+            await asyncio.sleep(1.5)
+
+    def _update_gpu(self, gpu: GpuActivity) -> None:
+        panel = self.query_one(GpuPanel)
+        self.history.clients = gpu
+        if self.no_sudo or self._stream_dead:
+            panel.display = gpu.load is not None or bool(gpu.seconds)
+            if gpu.load is not None:
+                self.history.gpu_active.append(gpu.load)
+            else:
+                self.history.gpu_active.clear()
+        panel.activity = gpu
+        self.query_one(CpuPanel).refresh()
+
+    def _poll_memory(self) -> None:
+        vm = psutil.virtual_memory()
+        self.history.ram_used.append(vm.percent / 100.0)
+        self.query_one(MemPanel).mem = (vm, psutil.swap_memory())
+
+    def _use_cpu_only(self, error: str = "") -> None:
+        self.interval_ms = max(200, self.interval_ms)
+        self.query_one(SummaryBar).interval = self.interval_ms
+        self._power_timer = self.set_interval(self.interval_ms / 1000, self._poll_power)
+        if error:
+            self._stream_dead = True
+            self.query_one(SummaryBar).stream_alive = False
+            self.notify(
+                f"{error}. Continuing without power readings. Retry with sudo -v && monmon.",
+                severity="warning",
+                timeout=6,
+            )
+            self.history.cpu_active.clear()
+            self.history.cores.clear()
+            self.query_one(CpuPanel).sample = None
+            self.query_one(SummaryBar).sample = None
+        self.query_one(GpuPanel).display = self.query_one(AnePanel).display = False
+        self.query_one(GpuPanel).sample = None
+        self.history.gpu_active.clear()
+        self.history.gpu_mw.clear()
+        psutil.cpu_percent(percpu=True)  # seed the first delta
 
     def _poll_power(self) -> None:
-        drained = None
-        try:
-            while True:
-                drained = self.reader.samples.get_nowait()
-        except queue.Empty:
-            pass
-
-        # Surface any stderr noise, but rate-limit so we don't spam.
-        now = time.monotonic()
-        if now - self._last_error > 5.0:
+        if self.no_sudo or self._stream_dead:
+            sample = self.hardware.cpu_sample()
+            if self._paused:
+                return
+            self.history.record_cpu(sample)
+        else:
+            now = time.monotonic()
+            if now - self._last_error > 5.0:
+                try:
+                    self.notify(self.reader.errors.get_nowait(), severity="warning", timeout=4)
+                    self._last_error = now
+                except queue.Empty:
+                    pass
+            sample = None
             try:
-                msg = self.reader.errors.get_nowait()
-                self.notify(msg, severity="warning", timeout=4)
-                self._last_error = now
+                while True:
+                    sample = self.reader.samples.get_nowait()
+                    if not self._paused:
+                        self.history.record(sample)
             except queue.Empty:
                 pass
+            if self._paused:
+                return
+            if sample is None and not self.reader.is_alive():
+                self._power_timer.stop()
+                self._use_cpu_only("powermetrics ended")
+                return
+            if sample is not None:
+                self._last_sample = now
+            self.query_one(SummaryBar).stale = now - self._last_sample > max(5, 3 * self.interval_ms / 1000)
+            if sample is None:
+                return
+            self.query_one(GpuPanel).sample = sample
+            self.query_one(AnePanel).sample = sample
 
-        if not self._stream_dead and not self.reader.is_alive():
-            self._stream_dead = True
-            self.query_one("#summary", SummaryBar).stream_alive = False
-            self.notify(
-                "powermetrics stream ended — quit and rerun: sudo -v && monmon",
-                severity="error",
-                timeout=10,
-            )
-
-        if drained is None or self._paused:
-            return
-        ane_mw = drained.ane_power_mw or 0.0
-        self._ane_ceiling_mw = max(self._ane_ceiling_mw, ane_mw)
-        self.history.cpu_active.append(overall_cpu_active(drained))
-        self.history.gpu_active.append(drained.gpu_active)
-        self.history.ane_ratio.append(min(1.0, ane_mw / self._ane_ceiling_mw))
-        self.history.package_mw.append(drained.package_power_mw or 0.0)
-
-        self.query_one("#cpu", CpuPanel).sample = drained
-        self.query_one("#gpu", GpuPanel).sample = drained
-        ane = self.query_one("#ane", AnePanel)
-        ane.ceiling_mw = self._ane_ceiling_mw
-        ane.sample = drained
-        self.query_one("#summary", SummaryBar).sample = drained
-
-    def _poll_procs(self) -> None:
-        if self._paused:
-            return
-        panel = self.query_one("#proc", ProcPanel)
-        panel.update_rows(proc_snapshot(limit=18, by=panel.sort_by, contains=panel.filter_text))
-
-        vm = psutil.virtual_memory()
-        swap = psutil.swap_memory()
-        self.history.ram_used.append(vm.percent / 100.0)
-        self.query_one("#mem", MemPanel).mem = (vm, swap)
-
-    def on_proc_panel_filter_changed(self, message: ProcPanel.FilterChanged) -> None:
-        self._poll_procs()
+        self.query_one(CpuPanel).sample = sample
+        self.query_one(SummaryBar).sample = sample
 
     def action_toggle_sort(self) -> None:
-        panel = self.query_one("#proc", ProcPanel)
+        panel = self.query_one(ProcPanel)
         panel.sort_by = "mem" if panel.sort_by == "cpu" else "cpu"
-        self._poll_procs()
+        panel.refresh_rows(reset=True)
+
+    def action_sort_gpu(self) -> None:
+        panel = self.query_one(ProcPanel)
+        if panel._gpu_col is None:
+            self.notify("No per-process GPU time reported yet.", timeout=3)
+            return
+        panel.sort_by = "gpu"
+        panel.refresh_rows(reset=True)
 
     def action_filter_procs(self) -> None:
-        self.query_one("#proc", ProcPanel).show_filter()
+        self.query_one(ProcPanel).show_filter()
 
     def action_toggle_pause(self) -> None:
         self._paused = not self._paused
-        self.query_one("#summary", SummaryBar).paused = self._paused
+        self.query_one(SummaryBar).paused = self._paused
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
 
     def action_kill_proc(self) -> None:
-        table = self.query_one("#proc-table", DataTable)
-        if not table.row_count:
+        panel = self.query_one(ProcPanel)
+        row = panel.selected()
+        if not row:
             return
-        try:
-            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
-        except CellDoesNotExist:
+        if not panel.cursor_visible():
+            panel.table.move_cursor(row=panel.table.cursor_row)
+            self.notify("Selection was offscreen. Check the highlighted process and press k again.")
             return
-        pid = int(key.value or -1)
-        name = str(table.get_row(key)[1])
+        if row.pid in (0, 1, os.getpid()) or row.process is None:
+            self.notify("This process is protected.", severity="warning")
+            return
 
         def _done(confirmed: bool | None) -> None:
             if not confirmed:
                 return
             try:
-                psutil.Process(pid).terminate()
-                self.notify(f"sent SIGTERM to {name} ({pid})", timeout=4)
+                if row.process is None or not row.process.is_running():
+                    raise psutil.NoSuchProcess(row.pid)
+                row.process.terminate()
+                self.notify(f"Sent SIGTERM to PID {row.pid}")
             except psutil.NoSuchProcess:
-                self.notify(f"{name} ({pid}) already exited", severity="warning", timeout=4)
+                self.notify(f"PID {row.pid} already exited", severity="warning")
             except psutil.AccessDenied:
-                self.notify(f"permission denied for {name} ({pid})", severity="error", timeout=4)
-            self._poll_procs()
+                self.notify(f"Permission denied for PID {row.pid}", severity="error")
 
-        self.push_screen(ConfirmKillScreen(pid, name), _done)
+        self.push_screen(ConfirmKillScreen(row.pid, row.name), _done)
 
     def on_unmount(self) -> None:
-        self.reader.stop()
+        if not self.no_sudo:
+            self.reader.stop()
 
 
-def run(interval_ms: int = 1000) -> None:
-    MonMonApp(interval_ms=interval_ms).run()
+def run(interval_ms: int = 1000, no_sudo: bool = False) -> None:
+    MonMonApp(interval_ms=interval_ms, no_sudo=no_sudo).run()

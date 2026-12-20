@@ -20,14 +20,14 @@ def test_fixture_invariants(path: Path) -> None:
     assert s.elapsed_ns > 0
     assert s.clusters
     for cluster in s.clusters:
-        assert cluster.kind in {"E", "P"}, f"unrecognized cluster name {cluster.name!r}"
+        assert cluster.kind in {"E", "P", "M", "S"}, f"unrecognized cluster name {cluster.name!r}"
         assert 0.0 <= cluster.active <= 1.0
-        assert cluster.freq_mhz >= 0.0
+        assert cluster.freq_mhz is not None and cluster.freq_mhz >= 0.0
         assert cluster.cores
         for core in cluster.cores:
             assert core.cpu_id >= 0
             assert 0.0 <= core.active <= 1.0
-    assert 0.0 <= s.gpu_active <= 1.0
+    assert s.gpu_active is None or 0.0 <= s.gpu_active <= 1.0
     for power in (s.gpu_power_mw, s.ane_power_mw, s.cpu_power_mw, s.package_power_mw):
         assert power is None or power >= 0.0
 
@@ -138,6 +138,12 @@ def test_missing_everything_parses() -> None:
     assert s.hw_model is None
 
 
+@pytest.mark.parametrize("idle", [float("nan"), float("inf"), "invalid"])
+def test_invalid_gpu_residency_is_unavailable(idle: float | str) -> None:
+    sample = parse_sample(plistlib.dumps({"gpu": {"idle_ratio": idle}}))
+    assert sample.gpu_active is None
+
+
 def test_cluster_kind_name_variants() -> None:
     for name in ("E-Cluster", "E0-Cluster", "ECPU", "e-cluster"):
         assert _cluster_kind(name) == "E"
@@ -162,3 +168,33 @@ def test_iter_plist_blocks_yields_trailing_block_without_nul() -> None:
 
 def test_iter_plist_blocks_skips_blank_blocks() -> None:
     assert list(_iter_plist_blocks([b"\x00 \n\x00\x00<p/>\x00"])) == [b"<p/>"]
+
+
+def test_prefer_package_to_combined_and_reject_invalid_power() -> None:
+    sample = parse_sample(
+        plistlib.dumps(
+            {
+                "elapsed_ns": 500_000_000,
+                "processor": {"combined_power": 500, "ane_power": -1, "gpu_power": float("nan")},
+                "package_energy": 400,
+            }
+        )
+    )
+    assert sample.package_power_mw == 800 and not sample.combined
+    assert sample.ane_power_mw is None and sample.gpu_power_mw is None
+    assert parse_sample(plistlib.dumps({"combined_power": 500})).combined
+
+
+def test_bad_blocks_cannot_starve_reader() -> None:
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from monmon.power import PowermetricsReader
+
+    reader = PowermetricsReader()
+    blocks = b"broken\x00" * 40 + (FIXTURE_DIR / "energy-keys.plist").read_bytes() + b"\x00"
+    reader._proc = Mock(stdout=BytesIO(blocks))
+    reader._run()
+    assert reader.errors.full()
+    assert reader.samples.get_nowait().ane_power_mw == 500
+    assert not reader.is_alive()

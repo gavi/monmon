@@ -1,146 +1,166 @@
 # monmon
 
-A terminal UI for watching Apple Silicon work: efficiency cores, performance
-cores, GPU, and the Neural Engine (NPU) — plus the top processes driving load.
+Watch Apple Silicon at work from your terminal. See how load moves between CPU
+cores, follow GPU and Neural Engine activity, and find the processes using the
+most CPU time, GPU time or memory.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="monmon demo — live E/P cores, GPU, ANE, memory, sorting, filtering, and help" width="900">
+  <img src="docs/demo.gif" alt="monmon showing per-core histories, GPU, Neural Engine and memory, then sorting, filtering and pausing the process table" width="960">
 </p>
 
-<p align="center"><sub>Live demo (sort · filter · help). Static version: <a href="docs/screenshot.png">screenshot</a>.</sub></p>
+<p align="center"><sub>Interactive dashboard with illustrative readings and process names · <a href="docs/screenshot.png">Still image</a></sub></p>
 
-> **One-shot build note**: this entire project was generated in a single pass
-> by **Claude Opus 4.7 (1M context)** running in Claude Code, from the prompt
-> shown at the bottom of this README. No manual edits were made before the
-> first successful run.
+## Quick start
 
-## Requirements
+On an Apple Silicon Mac, open the project directory and use
+[uv](https://github.com/astral-sh/uv) to run the current source with
+Python 3.12 or newer. Start without a password.
 
-- macOS on Apple Silicon (M1 or newer)
-- `sudo` access — Apple's `powermetrics` requires root
-- Homebrew (for the recommended install path) or Python 3.12+ and
-  [uv](https://github.com/astral-sh/uv) (for the source path)
+```sh
+uv run monmon --no-sudo
+```
 
-## Install
+For full hardware readings, run `uv run monmon`. See
+[Development](#development) for checkout instructions.
 
-### Homebrew (recommended)
+For the last published release, use [Homebrew](https://github.com/gavi/homebrew-monmon).
 
 ```sh
 brew install gavi/monmon/monmon
+monmon
 ```
 
-> **Homebrew 6+** requires trusting third-party taps once before installing
-> or upgrading from them: `brew trust gavi/monmon`
+If Homebrew asks you to trust the tap, review it and run `brew trust gavi/monmon`
+before installing. The updated dashboard and `--no-sudo` are in the source
+version and aren't in Homebrew 0.3.0.
 
-That's a shorthand for `brew tap gavi/monmon && brew install monmon`. It
-pulls the formula from [`gavi/homebrew-monmon`][tap], creates an isolated
-Python 3.12 virtualenv in `$(brew --prefix)/opt/monmon/libexec`, installs
-all dependencies pinned to exact versions, and puts `monmon` on your `$PATH`.
+## Choose what to monitor
 
-[tap]: https://github.com/gavi/homebrew-monmon
+| Command | Readings |
+| --- | --- |
+| `monmon` | Per-core activity and frequency, GPU, Neural Engine, power, RAM, swap and processes |
+| `monmon -i 500` | The same hardware readings every half second |
+| `monmon --no-sudo` | Per-core CPU load, available GPU counters, RAM, swap and processes without a password |
 
-### From source (for development)
+Full mode starts one Apple `powermetrics` stream. If needed, monmon runs
+`sudo -v` before opening the dashboard. The UI and process controls run as
+your user. If the prompt fails, try `sudo -v && monmon` in the same shell.
+
+The default sample interval is one second. Shorter intervals cost more CPU.
+The display refreshes at most five times a second. Processes, memory and
+GPU client counters refresh separately, about every 1.5 seconds.
+
+### Optional: skip the password prompt
+
+Run `monmon --no-sudo` to skip all sudo checks. This mode uses the CPU time
+macOS reports to `psutil` and GPU counters from the I/O Registry where available.
+It works without changing your system settings.
+Full mode also works with existing permission to run `powermetrics` without
+a password.
+
+## Find a busy process
+
+**When the GPU is busy, press `g`.** This ranks processes by their recent
+GPU time. The GPU panel also names the leading process and shows the time
+window, so you can keep the table sorted by CPU or memory.
+
+Press `/`, type part of a name or PID, and press **Enter** to move back
+to the table. Press **p** to freeze the readings and **s** to compare CPU
+and memory use in that same snapshot. You can scroll and search the whole
+process list, including rows that start offscreen.
+
+The cursor follows the top rank until you select a process. It then follows
+that PID through changes in rank. If the selection is offscreen, pressing
+`k` brings it back into view. Press `k` again to open the confirmation.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Select a process |
+| Ctrl+Home / Ctrl+End | Jump to the first or last process |
+| `s` | Switch between CPU and memory sort, or click the CPU or memory heading |
+| `g` | Sort by recent GPU time, or click the GPU s heading |
+| `/` | Filter by name or PID |
+| Enter | Keep the filter and return to the table |
+| Esc | Clear the filter or dismiss a dialog |
+| `p` | Pause or resume the display |
+| `k` | Review the process name and PID, then press `y` to send SIGTERM or `n` to cancel |
+| `?` | Show keyboard shortcuts |
+| `q` | Quit |
+
+At 80×24 the dashboard keeps the process table alongside the CPU panel.
+Short windows pair cores or show cluster averages. Below 80 columns, the
+panels stack. Wider windows add per-core histories and peaks. Taller windows
+use the space below the cores for CPU and GPU charts. Each chart shows its
+scale, average and peak over the displayed samples. When the Peak column is
+visible, each core's history scales to that peak to reveal small bursts.
+The current load meters always use a fixed 0–100% scale. If GPU power and
+load are unavailable or steady, the second chart compares recent GPU time
+relative to the busiest process. It falls back to memory when no process
+reports GPU work.
+
+## Reading the numbers
+
+- **CPU** shows the mean activity across individual cores. Full mode measures
+  time spent neither idle nor powered down. Core labels use the local hardware
+  topology when available, including Performance and Super cores on M5 Max.
+- **GPU** shows active residency, frequency and estimated power in full mode.
+  Without sudo it shows device utilization when the driver reports it.
+- **GPU s** sums increases in each process's accelerator client counters over
+  the last 15 seconds or less. The GPU panel shows the actual window. Long
+  jobs can report in bursts and queues can overlap, so these times can exceed
+  wall time. They measure reported work and don't divide up device utilization.
+  Closing one GPU client preserves its recent work while another client of
+  that process remains active. A dash indicates an unavailable reading.
+  A GPU-only row is read-only.
+- **Neural Engine** activity is inferred from power draw. Its bar starts with an 8 W
+  scale and expands to the highest reading observed in the session.
+- **Power** is labeled *Package* or *Combined* according to the field macOS
+  supplies. Some macOS versions report zero CPU power even under load.
+  Missing power readings appear as a dash or *Unavailable*.
+- **Memory** shows total RAM minus available RAM, with swap usage alongside.
+  **Mem MiB** is the process's resident memory. **CPU %** can exceed 100%
+  when a process uses more than one core.
+
+If hardware readings stall, the status bar flags stale data. If the stream
+exits, monmon keeps the unprivileged readings live. Restart with
+`sudo -v && monmon` to recover the hardware panels.
+
+## Development
 
 ```sh
 git clone https://github.com/gavi/monmon.git
 cd monmon
-uv sync
+uv sync --locked
+uv run monmon --no-sudo
 uv run monmon
 ```
 
-Checks (all run headless, no sudo needed — CI runs the same three):
+Run the same checks as CI. The live hardware test skips when passwordless
+access is unavailable.
 
 ```sh
-uv run pytest        # parser fixtures + Textual UI tests
-uv run ruff check .  # lint
-uv run mypy          # typecheck
+uv run pytest
+uv run ruff check .
+uv run mypy
 ```
 
-Parser tests run against recorded `powermetrics` samples in
-`tests/fixtures/` — contributions of captures from other chips and macOS
-versions are welcome; see `tests/fixtures/README.md`.
+Hardware parsing uses NUL-delimited XML plists from the `cpu_power`,
+`gpu_power` and `ane_power` samplers. [Recorded samples](tests/fixtures/README.md)
+from other chips and macOS versions are welcome.
 
-## Run
+## Upgrade or uninstall
 
 ```sh
-monmon                 # 1 s sample interval
-monmon --interval 500  # 500 ms samples — snappier, more CPU overhead
-monmon --help
+brew update && brew upgrade monmon
+brew uninstall monmon
+brew untap gavi/monmon
 ```
 
-The first time you launch, macOS prompts for your password so `sudo` can
-start `powermetrics`. The credential is cached for the session, so subsequent
-runs in the same shell skip the prompt.
+<details>
+<summary>Original prompt</summary>
 
-If the in-TUI password prompt fails (common on TouchID-only setups where
-subprocess sudo can't trigger the biometric dialog), cache your credential
-in the shell first:
-
-```sh
-sudo -v && monmon
-```
-
-Keys:
-
-| key | action |
-|-----|--------|
-| `s` | sort process table by CPU / memory |
-| `/` | filter processes by name (`esc` clears) |
-| `k` | kill the selected process (asks first) |
-| `p` | pause / resume sampling |
-| `?` | help |
-| `q` | quit |
-
-The layout stacks vertically on terminals narrower than 100 columns.
-
-### Optional: skip the password prompt
-
-`powermetrics` is read-only telemetry, so it is reasonable to allow it — and
-only it — through sudo without a password:
-
-```sh
-echo "$(whoami) ALL=(root) NOPASSWD: /usr/bin/powermetrics" | sudo tee /etc/sudoers.d/powermetrics
-sudo chmod 440 /etc/sudoers.d/powermetrics
-sudo visudo -c
-```
-
-monmon detects the rule and starts without prompting. Undo it any time with
-`sudo rm /etc/sudoers.d/powermetrics`.
-
-## Upgrade / uninstall
-
-```sh
-brew update && brew upgrade monmon    # pull in new releases
-brew uninstall monmon                  # remove
-brew untap gavi/monmon                 # drop the tap too
-```
-
-## What you see
-
-- **CPU panel**: every E-core and P-core cluster with per-core active-residency
-  bars and current frequency, plus a rolling overall-load sparkline.
-  E-clusters render in cyan, P-clusters in magenta.
-- **GPU panel**: active residency, frequency, power draw, and history.
-- **NPU panel**: Apple Neural Engine power. `powermetrics` doesn't expose an
-  "active" counter for ANE, so monmon treats any non-trivial power draw as
-  "in use" and scales the bar against an 8 W ceiling that self-calibrates
-  upward if your chip draws more.
-- **Memory panel**: RAM used vs total, swap, and history.
-- **Process table**: top processes by CPU or memory from `psutil` — press
-  `s` to toggle the sort key. (powermetrics' task sampler is unreliable
-  across macOS versions, so we use psutil for the "what's running?" view.)
-- **Summary bar**: chip model, core counts, and package power with a
-  sparkline scaled to the session's peak.
-
-## Data source
-
-Everything above comes from a single `powermetrics -f plist` stream with the
-`cpu_power`, `gpu_power`, and `ane_power` samplers. Samples are NUL-delimited
-XML plists; see `src/monmon/power.py` for the parser.
-
-## Origin prompt
-
-This is the exact prompt that produced the project, verbatim:
+The first working version was generated in one pass by Claude Opus 4.7
+(1M context) in Claude Code from this prompt.
 
 ```
 lets build a mac monitoring system that shows gpu
@@ -149,6 +169,4 @@ uv for package management and tui
 we need to see e-cores and p-cores and also gpu and npu to see what is being run
 go ahead a build it
 ```
-
-Model: **Claude Opus 4.7 (1M context)** via Claude Code. One-shot — the only
-follow-up was a cosmetic request to add this section and a `CLAUDE.md`.
+</details>
