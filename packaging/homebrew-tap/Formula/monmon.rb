@@ -1,10 +1,10 @@
 class Monmon < Formula
   include Language::Python::Virtualenv
 
-  desc "macOS silicon monitor (E/P cores, GPU, NPU) with a TUI"
+  desc "Terminal monitor for Apple Silicon CPU, GPU, Neural Engine and processes"
   homepage "https://github.com/gavi/monmon"
-  url "https://files.pythonhosted.org/packages/03/4e/c3630d447c911d87a1dda8fa7c5bd2fbfa0832f559a84dd11ad97dd6f591/monmon-0.3.0.tar.gz"
-  sha256 "8874b1dacee08b71443813fa07d0a01282b247f70f7b975604e429b3d6e0afc9"
+  url "https://files.pythonhosted.org/packages/be/52/296b0625a23c1a97435cfe25af2603abf0bff572c1a5a8d11a46978494e8/monmon-0.4.0.tar.gz"
+  sha256 "0a4370e9a66f373d29bb86a998241142fe1a2807236d98f8bfec3f20b431be84"
   license "MIT"
 
   depends_on "python@3.12"
@@ -70,22 +70,20 @@ class Monmon < Formula
 
   def caveats
     <<~EOS
-      monmon reads Apple's powermetrics, which requires root privileges.
-      You will be prompted for your password the first time you run it.
+      To monitor CPU load, available GPU counters, memory and processes
+      without a password, run
 
-      If the in-process sudo prompt fails (common on TouchID-only setups),
-      cache your credential in the shell first:
+        monmon --no-sudo
+
+      For power, clock speeds and Neural Engine readings, monmon uses
+      Apple's powermetrics. If the password prompt fails, run
 
         sudo -v && monmon
-
-      To skip the prompt permanently, allow powermetrics (and only it)
-      through sudo without a password — see the README:
-
-        https://github.com/gavi/monmon#optional-skip-the-password-prompt
     EOS
   end
 
   test do
-    assert_match "monmon", shell_output("#{bin}/monmon --help")
+    assert_equal "monmon #{version}", shell_output("#{bin}/monmon --version").strip
+    assert_match "--no-sudo", shell_output("#{bin}/monmon --help")
   end
 end

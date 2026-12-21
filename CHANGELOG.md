@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-21
 
 ### Added
 - `monmon --no-sudo` shows live per-core load, available GPU counters, memory,

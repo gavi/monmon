@@ -8,31 +8,27 @@ most CPU time, GPU time or memory.
   <img src="docs/demo.gif" alt="monmon showing per-core histories, GPU, Neural Engine and memory, then sorting, filtering and pausing the process table" width="960">
 </p>
 
-<p align="center"><sub>Interactive dashboard with illustrative readings and process names · <a href="docs/screenshot.png">Still image</a></sub></p>
+<p align="center">
+  <a href="docs/screenshot.png">M5 Max · GPU ranking</a> &nbsp;·&nbsp;
+  <a href="docs/no-sudo.png">M2 Pro · 80×24 without sudo</a>
+  <br><sub>The demo and screenshots use illustrative readings and process names.</sub>
+</p>
 
 ## Quick start
 
-On an Apple Silicon Mac, open the project directory and use
-[uv](https://github.com/astral-sh/uv) to run the current source with
-Python 3.12 or newer. Start without a password.
-
-```sh
-uv run monmon --no-sudo
-```
-
-For full hardware readings, run `uv run monmon`. See
-[Development](#development) for checkout instructions.
-
-For the last published release, use [Homebrew](https://github.com/gavi/homebrew-monmon).
+On an Apple Silicon Mac, install monmon from the
+[Homebrew tap](https://github.com/gavi/homebrew-monmon) and start without a password.
 
 ```sh
 brew install gavi/monmon/monmon
-monmon
+monmon --no-sudo
 ```
 
+Run `monmon` for power, clock speeds and Neural Engine readings. To run from
+source with [uv](https://github.com/astral-sh/uv), see [Development](#development).
+
 If Homebrew asks you to trust the tap, review it and run `brew trust gavi/monmon`
-before installing. The updated dashboard and `--no-sudo` are in the source
-version and aren't in Homebrew 0.3.0.
+before installing.
 
 ## Choose what to monitor
 
@@ -58,11 +54,28 @@ It works without changing your system settings.
 Full mode also works with existing permission to run `powermetrics` without
 a password.
 
+<details>
+<summary>See the compact dashboard in an 80×24 terminal</summary>
+
+![monmon on an M2 Pro without sudo, showing 12 cores, GPU utilization, memory and processes sorted by CPU](docs/no-sudo.png)
+
+</details>
+
 ## Find a busy process
 
 **When the GPU is busy, press `g`.** This ranks processes by their recent
 GPU time. The GPU panel also names the leading process and shows the time
 window, so you can keep the table sorted by CPU or memory.
+
+<details>
+<summary>See GPU time by process on an 18-core M5 Max</summary>
+
+![monmon on an M5 Max with per-core peaks, CPU load and GPU power charts, and Blender leading the process table](docs/screenshot.png)
+
+In this example, Blender reported 9.72 seconds of GPU work in the last
+14.6 seconds. The 86.8% reading above it covers the whole GPU.
+
+</details>
 
 Press `/`, type part of a name or PID, and press **Enter** to move back
 to the table. Press **p** to freeze the readings and **s** to compare CPU
